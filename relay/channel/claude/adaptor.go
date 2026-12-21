@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -20,6 +21,123 @@ import (
 )
 
 type Adaptor struct {
+}
+
+// NormalizeClaudeMediaURLs converts native Claude image and document URL
+// sources to inline base64 while preserving all unrelated request fields.
+func (a *Adaptor) NormalizeClaudeMediaURLs(c *gin.Context, body []byte) ([]byte, error) {
+	normalized, changed, err := normalizeClaudeJSONValue(c, common.RawMessage(body))
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return body, nil
+	}
+	return normalized, nil
+}
+
+func normalizeClaudeJSONValue(c *gin.Context, value common.RawMessage) (common.RawMessage, bool, error) {
+	switch common.GetJsonType(value) {
+	case "object":
+		var object map[string]common.RawMessage
+		if err := common.Unmarshal(value, &object); err != nil {
+			return nil, false, err
+		}
+
+		changed := false
+		if mediaType, ok := claudeJSONType(object["type"]); ok && (mediaType == "image" || mediaType == "document") {
+			if source, ok := claudeJSONObject(object["source"]); ok {
+				if sourceType, ok := claudeJSONType(source["type"]); ok && sourceType == "url" {
+					var url string
+					if err := common.Unmarshal(source["url"], &url); err != nil || url == "" {
+						if err != nil {
+							return nil, false, fmt.Errorf("decode Claude media URL: %w", err)
+						}
+						return nil, false, errors.New("Claude media URL is empty")
+					}
+					base64Data, mimeType, err := service.GetBase64Data(c, types.NewURLFileSource(url), "formatting media for Claude")
+					if err != nil {
+						return nil, false, fmt.Errorf("get file base64 from url failed: %w", err)
+					}
+					source["type"], _ = common.Marshal("base64")
+					source["media_type"], _ = common.Marshal(mimeType)
+					source["data"], _ = common.Marshal(base64Data)
+					delete(source, "url")
+					updatedSource, err := common.Marshal(source)
+					if err != nil {
+						return nil, false, err
+					}
+					object["source"] = updatedSource
+					changed = true
+				}
+			}
+		}
+
+		for key, child := range object {
+			if key == "source" && changed {
+				continue
+			}
+			updated, childChanged, err := normalizeClaudeJSONValue(c, child)
+			if err != nil {
+				return nil, false, err
+			}
+			if childChanged {
+				object[key] = updated
+				changed = true
+			}
+		}
+		if !changed {
+			return value, false, nil
+		}
+		updated, err := common.Marshal(object)
+		return updated, true, err
+
+	case "array":
+		var array []common.RawMessage
+		if err := common.Unmarshal(value, &array); err != nil {
+			return nil, false, err
+		}
+		changed := false
+		for i, child := range array {
+			updated, childChanged, err := normalizeClaudeJSONValue(c, child)
+			if err != nil {
+				return nil, false, err
+			}
+			if childChanged {
+				array[i] = updated
+				changed = true
+			}
+		}
+		if !changed {
+			return value, false, nil
+		}
+		updated, err := common.Marshal(array)
+		return updated, true, err
+	default:
+		return value, false, nil
+	}
+}
+
+func claudeJSONObject(value common.RawMessage) (map[string]common.RawMessage, bool) {
+	if common.GetJsonType(value) != "object" {
+		return nil, false
+	}
+	var object map[string]common.RawMessage
+	if err := common.Unmarshal(value, &object); err != nil {
+		return nil, false
+	}
+	return object, true
+}
+
+func claudeJSONType(value common.RawMessage) (string, bool) {
+	if common.GetJsonType(value) != "string" {
+		return "", false
+	}
+	var result string
+	if err := common.Unmarshal(value, &result); err != nil {
+		return "", false
+	}
+	return result, true
 }
 
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
